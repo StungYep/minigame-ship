@@ -87,7 +87,7 @@ export const itchAdapter: PlatformAdapter = {
       });
     }
 
-    const butlerFound = await ctx.runner.which(target.butlerPath);
+    const butlerFound = await ctx.runner.which(target.butlerPath, { cwd: ctx.configDir });
     if (butlerFound) {
       results.push({
         target: 'itch',
@@ -99,7 +99,7 @@ export const itchAdapter: PlatformAdapter = {
       results.push({
         target: 'itch',
         code: 'itch.cli',
-        status: 'warn',
+        status: ctx.dryRun ? 'warn' : 'error',
         message: `butler CLI "${target.butlerPath}" not found on PATH.`,
         hint: 'Install butler from https://itch.io/docs/butler/ and run "butler login".',
       });
@@ -156,12 +156,16 @@ export const itchAdapter: PlatformAdapter = {
       };
     }
 
+    const inheritStdio = ctx.inheritStdio ?? true;
     const result = await ctx.runner.exec(target.butlerPath, args, {
       cwd: ctx.configDir,
-      inheritStdio: true,
+      inheritStdio,
     });
     if (result.exitCode !== 0) {
-      throw new Error(`butler push exited with code ${result.exitCode}`);
+      const detail = result.stderr.trim() || result.stdout.trim();
+      throw new Error(
+        `butler push exited with code ${result.exitCode}${detail ? `: ${detail}` : ''}`,
+      );
     }
 
     return {
@@ -170,6 +174,9 @@ export const itchAdapter: PlatformAdapter = {
       success: true,
       summary: `Pushed ${outDir} to itch.io (${target.target}) v${userVersion}`,
       plannedCommands: [plannedCommand],
+      ...(!inheritStdio && (result.stdout.trim() || result.stderr.trim())
+        ? { details: { stdout: result.stdout.trim(), stderr: result.stderr.trim() } }
+        : {}),
     };
   },
 };

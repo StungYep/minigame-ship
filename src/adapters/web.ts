@@ -79,7 +79,7 @@ export const webAdapter: PlatformAdapter = {
         });
       }
 
-      const wranglerFound = await ctx.runner.which(target.wranglerPath);
+      const wranglerFound = await ctx.runner.which(target.wranglerPath, { cwd: ctx.configDir });
       if (wranglerFound) {
         results.push({
           target: 'web',
@@ -91,7 +91,7 @@ export const webAdapter: PlatformAdapter = {
         results.push({
           target: 'web',
           code: 'web.cli',
-          status: 'warn',
+          status: ctx.dryRun ? 'warn' : 'error',
           message: `wrangler CLI "${target.wranglerPath}" not found on PATH.`,
           hint: 'Install with "npm i -D wrangler" and authenticate via "wrangler login".',
         });
@@ -224,12 +224,16 @@ export const webAdapter: PlatformAdapter = {
       };
     }
 
+    const inheritStdio = ctx.inheritStdio ?? true;
     const result = await ctx.runner.exec(target.wranglerPath, args, {
       cwd: ctx.configDir,
-      inheritStdio: true,
+      inheritStdio,
     });
     if (result.exitCode !== 0) {
-      throw new Error(`wrangler pages deploy exited with code ${result.exitCode}`);
+      const detail = result.stderr.trim() || result.stdout.trim();
+      throw new Error(
+        `wrangler pages deploy exited with code ${result.exitCode}${detail ? `: ${detail}` : ''}`,
+      );
     }
 
     return {
@@ -238,6 +242,9 @@ export const webAdapter: PlatformAdapter = {
       success: true,
       summary: `Deployed ${outDir} to Cloudflare Pages project "${target.projectName}"`,
       plannedCommands: [plannedCommand],
+      ...(!inheritStdio && (result.stdout.trim() || result.stderr.trim())
+        ? { details: { stdout: result.stdout.trim(), stderr: result.stderr.trim() } }
+        : {}),
     };
   },
 };

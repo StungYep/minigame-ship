@@ -1,7 +1,6 @@
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { deflateRawSync } from 'node:zlib';
-import { normalizePosixPath } from './fs.js';
 
 const CRC32_TABLE = new Uint32Array(256);
 for (let i = 0; i < 256; i += 1) {
@@ -34,6 +33,27 @@ function toDosTimeDate(date: Date): { dosTime: number; dosDate: number } {
   return { dosTime, dosDate };
 }
 
+export function assertSafeZipEntryName(entryName: string): void {
+  if (!entryName || entryName.length === 0) {
+    throw new Error('ZIP entry name must not be empty.');
+  }
+  if (entryName.includes('\0')) {
+    throw new Error(`Unsafe ZIP entry name containing NUL byte: ${JSON.stringify(entryName)}`);
+  }
+  if (entryName.includes('\\')) {
+    throw new Error(`Unsafe ZIP entry name containing backslash: "${entryName}"`);
+  }
+  if (entryName.startsWith('/') || /^[a-zA-Z]:/.test(entryName)) {
+    throw new Error(`Unsafe absolute ZIP entry name: "${entryName}"`);
+  }
+  const segments = entryName.split('/');
+  for (const segment of segments) {
+    if (segment === '' || segment === '.' || segment === '..') {
+      throw new Error(`Unsafe ZIP entry path traversal segment in "${entryName}"`);
+    }
+  }
+}
+
 export interface ZipArchiveResult {
   outputPath: string;
   fileCount: number;
@@ -46,11 +66,12 @@ export async function createZipArchive(
   outputPath: string,
 ): Promise<ZipArchiveResult> {
   const resolvedSource = path.resolve(sourceDir);
+  const canonicalSource = await realpath(resolvedSource);
   const resolvedOutput = path.resolve(outputPath);
 
   const files: { fullPath: string; relPath: string }[] = [];
 
-  async function walk(dir: string): Promise<void> {
+  async function walk(dir: string, relPrefix: string): Promise<void> {
     const entries = await readdir(dir, { withFileTypes: true });
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
@@ -61,18 +82,57 @@ export async function createZipArchive(
       if (entry.name === '.git' || entry.name === '.DS_Store') {
         continue;
       }
-      if (entry.isDirectory()) {
-        await walk(fullPath);
-      } else if (entry.isFile()) {
+      if (
+        entry.name.includes('\\') ||
+        entry.name.includes('/') ||
+        entry.name.includes('\0') ||
+        entry.name === '.' ||
+        entry.name === '..'
+      ) {
+        throw new Error(`Unsafe ZIP entry name: "${entry.name}"`);
+      }
+
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+
+      if (entry.isSymbolicLink()) {
+        throw new Error(`Refusing to archive symbolic link: "${relPath}"`);
+      }
+
+      const entryLstat = await lstat(fullPath);
+      if (entryLstat.isSymbolicLink()) {
+        throw new Error(`Refusing to archive symbolic link: "${relPath}"`);
+      }
+
+      const canonicalEntry = await realpath(fullPath);
+      const relCanonical = path.relative(canonicalSource, canonicalEntry);
+      if (
+        relCanonical === '' ||
+        relCanonical === '..' ||
+        relCanonical.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(relCanonical)
+      ) {
+        throw new Error(`Refusing to archive path outside source directory: "${relPath}"`);
+      }
+
+      if (entryLstat.isDirectory()) {
+        await walk(fullPath, relPath);
+      } else if (entryLstat.isFile()) {
+        assertSafeZipEntryName(relPath);
         files.push({
           fullPath,
-          relPath: normalizePosixPath(path.relative(resolvedSource, fullPath)),
+          relPath,
         });
       }
     }
   }
 
-  await walk(resolvedSource);
+  await walk(resolvedSource, '');
+
+  if (files.length > 0xffff) {
+    throw new Error(
+      `ZIP archive exceeds 65,535 entry limit (${files.length} files); ZIP64 is not supported.`,
+    );
+  }
 
   const localParts: Buffer[] = [];
   const centralParts: Buffer[] = [];

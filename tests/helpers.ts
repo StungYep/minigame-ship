@@ -25,6 +25,9 @@ export async function createFullFixture(
     wxAppId?: string;
     wxProjectConfigAppId?: string;
     wxGameJson?: Record<string, unknown>;
+    wxConfig?: Record<string, unknown>;
+    douyinConfig?: Record<string, unknown>;
+    itchConfig?: Record<string, unknown>;
     webProvider?: 'cloudflare-pages' | 'zip';
     extraConfig?: Record<string, unknown>;
   } = {},
@@ -66,6 +69,18 @@ export async function createFullFixture(
     JSON.stringify({ deviceOrientation: 'portrait' }, null, 2),
     'utf8',
   );
+  await writeFile(
+    path.join(douyinDir, 'project.config.json'),
+    JSON.stringify(
+      {
+        projectname: 'fixture-game',
+        appid: 'tt1234567890abcdef',
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
   await writeFile(path.join(douyinDir, 'game.js'), 'console.log("hello douyin");\n', 'utf8');
 
   await writeFile(
@@ -88,18 +103,21 @@ export async function createFullFixture(
         maxMainPackageSizeMB: 4,
         robot: 1,
         ignores: ['node_modules/**/*'],
+        ...(overrides.wxConfig ?? {}),
       },
       douyin: {
         enabled: true,
         outDir: 'dist/douyin',
         appid: 'tt1234567890abcdef',
         cliPath: 'tmg',
+        ...(overrides.douyinConfig ?? {}),
       },
       itch: {
         enabled: true,
         outDir: 'dist/web',
         target: 'stungyep/fixture-game:html5',
         butlerPath: 'butler',
+        ...(overrides.itchConfig ?? {}),
       },
       web:
         overrides.webProvider === 'zip'
@@ -126,19 +144,36 @@ export async function createFullFixture(
   return { dir, configPath, cleanup };
 }
 
-export function createStubRunner(availableTools: string[] = []): CommandRunner & {
-  execCalls: { command: string; args: string[] }[];
+export function createStubRunner(
+  availableTools: string[] = [],
+  options: {
+    execHandler?: (
+      command: string,
+      args: string[],
+      execOpts?: { cwd?: string; inheritStdio?: boolean },
+    ) => Promise<ExecCommandResult> | ExecCommandResult;
+  } = {},
+): CommandRunner & {
+  execCalls: { command: string; args: string[]; cwd?: string; inheritStdio?: boolean }[];
   shellCalls: string[];
 } {
-  const execCalls: { command: string; args: string[] }[] = [];
+  const execCalls: { command: string; args: string[]; cwd?: string; inheritStdio?: boolean }[] = [];
   const shellCalls: string[] = [];
   const toolSet = new Set(availableTools);
 
   return {
     execCalls,
     shellCalls,
-    async exec(command: string, args: string[]): Promise<ExecCommandResult> {
-      execCalls.push({ command, args });
+    async exec(command: string, args: string[], execOpts = {}): Promise<ExecCommandResult> {
+      execCalls.push({
+        command,
+        args,
+        cwd: execOpts.cwd,
+        inheritStdio: execOpts.inheritStdio,
+      });
+      if (options.execHandler) {
+        return options.execHandler(command, args, execOpts);
+      }
       return { exitCode: 0, stdout: '', stderr: '' };
     },
     async execShell(command: string): Promise<ExecCommandResult> {

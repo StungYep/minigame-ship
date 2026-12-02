@@ -25,6 +25,7 @@ export interface DeployResult {
   target: TargetId;
   dryRun: boolean;
   success: boolean;
+  skipped?: boolean;
   summary: string;
   plannedCommands: string[];
   details?: Record<string, unknown>;
@@ -36,6 +37,11 @@ export interface ExecCommandOptions {
   inheritStdio?: boolean;
 }
 
+export interface WhichOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
 export interface ExecCommandResult {
   exitCode: number;
   stdout: string;
@@ -45,7 +51,7 @@ export interface ExecCommandResult {
 export interface CommandRunner {
   exec(command: string, args: string[], options?: ExecCommandOptions): Promise<ExecCommandResult>;
   execShell(command: string, options?: ExecCommandOptions): Promise<ExecCommandResult>;
-  which(executable: string): Promise<string | null>;
+  which(executable: string, options?: WhichOptions): Promise<string | null>;
 }
 
 export interface AdapterContext {
@@ -56,6 +62,7 @@ export interface AdapterContext {
   version: string;
   desc: string;
   dryRun: boolean;
+  inheritStdio?: boolean;
   runner: CommandRunner;
   log: (message: string) => void;
 }

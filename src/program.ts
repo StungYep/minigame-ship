@@ -46,6 +46,11 @@ export function createProgram(): Command {
       const verb = result.overwritten ? 'Overwrote' : 'Created';
       console.log(pc.green(`${verb} ${result.configPath}`));
       console.log(pc.dim('Next step: edit your AppIDs/paths and run "minigame-ship doctor".'));
+      console.log(
+        pc.dim(
+          'Security tip: keep WeChat private keys outside your Git repo or pass them via the WX_PRIVATE_KEY env var.',
+        ),
+      );
     });
 
   program
@@ -101,6 +106,7 @@ export function createProgram(): Command {
     .option('--version <ver>', 'Release version string (overrides config version)')
     .option('-d, --desc <desc>', 'Release description / changelog')
     .option('--dry-run', 'Print upload plan/commands without performing external uploads', false)
+    .option('--fail-fast', 'Stop deploying remaining targets after the first failure', false)
     .option('--json', 'Output machine-readable JSON result', false)
     .action(
       async (opts: {
@@ -109,6 +115,7 @@ export function createProgram(): Command {
         version?: string;
         desc?: string;
         dryRun?: boolean;
+        failFast?: boolean;
         json?: boolean;
       }) => {
         const targets = parseTargetsOption(opts.targets);
@@ -118,6 +125,8 @@ export function createProgram(): Command {
           version: opts.version,
           desc: opts.desc,
           dryRun: opts.dryRun,
+          failFast: opts.failFast,
+          inheritStdio: !opts.json,
           log: (msg) => {
             if (!opts.json) {
               console.log(pc.dim(msg));

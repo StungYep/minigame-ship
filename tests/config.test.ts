@@ -119,4 +119,33 @@ describe('config loading & schema validation', () => {
     expect(selectTargets(config, ['web'])).toEqual(['web']);
     expect(() => selectTargets(config, ['itch'])).toThrow(/not configured/);
   });
+
+  it('rejects unverified targets.douyin.channel and accepts WeChat privateKeyEnv & package limit fields', () => {
+    expect(() =>
+      validateConfigData({
+        name: 'bad-douyin',
+        targets: {
+          douyin: {
+            outDir: 'dist/douyin',
+            channel: 'beta',
+          },
+        },
+      }),
+    ).toThrow(ConfigError);
+
+    const valid = validateConfigData({
+      name: 'wx-env-config',
+      targets: {
+        wx: {
+          outDir: 'dist/wx',
+          appid: 'wx1234567890abcdef',
+          privateKeyEnv: 'WX_PRIVATE_KEY',
+        },
+      },
+    });
+    expect(valid.targets.wx?.privateKeyEnv).toBe('WX_PRIVATE_KEY');
+    expect(valid.targets.wx?.maxMainPackageSizeMB).toBe(4);
+    expect(valid.targets.wx?.maxTotalPackageSizeMB).toBe(30);
+    expect(valid.targets.wx?.maxIndependentSubpackageSizeMB).toBe(4);
+  });
 });

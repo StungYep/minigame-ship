@@ -19,8 +19,14 @@ const BaseTargetSchema = z.object({
 export const WeChatTargetSchema = BaseTargetSchema.extend({
   appid: z.string().trim().optional(),
   privateKeyPath: z.string().trim().optional(),
+  privateKeyEnv: z.string().trim().min(1, 'privateKeyEnv must not be empty').optional(),
   projectPath: z.string().trim().min(1).optional(),
   maxMainPackageSizeMB: z.number().positive('maxMainPackageSizeMB must be > 0').default(4),
+  maxTotalPackageSizeMB: z.number().positive('maxTotalPackageSizeMB must be > 0').default(30),
+  maxIndependentSubpackageSizeMB: z
+    .number()
+    .positive('maxIndependentSubpackageSizeMB must be > 0')
+    .default(4),
   robot: z.number().int().min(1).max(30).default(1),
   ignores: z.array(z.string().min(1)).default(['node_modules/**/*']),
   uploadMode: z.enum(['auto', 'sdk', 'cli']).default('auto'),
@@ -31,7 +37,6 @@ export const WeChatTargetSchema = BaseTargetSchema.extend({
 export const DouyinTargetSchema = BaseTargetSchema.extend({
   appid: z.string().trim().optional(),
   cliPath: z.string().trim().min(1).default('tmg'),
-  channel: z.string().trim().min(1).optional(),
   qrcodeOutput: z.string().trim().min(1).optional(),
 }).strict();
 
@@ -123,7 +128,7 @@ export function createStarterConfig(projectName = 'my-minigame'): Record<string,
         enabled: true,
         outDir: 'dist/wx',
         appid: 'wx0000000000000000',
-        privateKeyPath: './private.wx.key',
+        privateKeyEnv: 'WX_PRIVATE_KEY',
         maxMainPackageSizeMB: 4,
         robot: 1,
         ignores: ['node_modules/**/*'],

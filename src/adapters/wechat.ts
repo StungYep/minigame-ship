@@ -1,18 +1,28 @@
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import type { AdapterContext, CheckResult, DeployResult, PrepareResult } from '../types.js';
 import {
   calculateDirectorySize,
   formatBytes,
+  globToRegExp,
   isDirectory,
   isFile,
+  normalizePosixPath,
+  pathExists,
   readJsonFile,
   writeJsonFile,
 } from '../utils/fs.js';
-import { formatCommand } from '../utils/process.js';
+import {
+  createDefaultCommandRunner,
+  findExecutable,
+  formatCommand,
+} from '../utils/process.js';
 import type { PlatformAdapter } from './types.js';
 
 const BYTES_PER_MB = 1024 * 1024;
+const DEFAULT_WX_PRIVATE_KEY_ENV = 'WX_PRIVATE_KEY';
 
 interface MiniprogramCiModule {
   Project: new (options: {
@@ -30,6 +40,19 @@ interface MiniprogramCiModule {
     setting?: Record<string, boolean>;
   }) => Promise<unknown>;
 }
+
+interface SubpackageDescriptor {
+  name: string;
+  root: string;
+  independent: boolean;
+}
+
+type ResolvedPrivateKey =
+  | { kind: 'env'; envName: string; value: string }
+  | { kind: 'file'; filePath: string }
+  | { kind: 'missing'; message: string; hint: string };
+
+type GitKeyHygieneStatus = 'outside-git' | 'ignored' | 'unignored' | 'tracked';
 
 function tryResolveMiniprogramCi(configPath: string): string | null {
   for (const base of [configPath, import.meta.url]) {
@@ -56,21 +79,26 @@ async function loadMiniprogramCi(configPath: string): Promise<MiniprogramCiModul
   return mod.default ?? mod;
 }
 
-function extractSubpackageRoots(gameJson: Record<string, unknown>): string[] {
+function extractSubpackages(gameJson: Record<string, unknown>): SubpackageDescriptor[] {
   const rawList = gameJson.subpackages ?? gameJson.subPackages;
   if (!Array.isArray(rawList)) {
     return [];
   }
-  const roots: string[] = [];
+  const descriptors: SubpackageDescriptor[] = [];
   for (const item of rawList) {
     if (item && typeof item === 'object' && 'root' in item && typeof item.root === 'string') {
-      const trimmed = item.root.trim();
-      if (trimmed.length > 0) {
-        roots.push(trimmed);
+      const normalizedRoot = normalizePosixPath(item.root.trim());
+      if (normalizedRoot.length > 0) {
+        const name =
+          'name' in item && typeof item.name === 'string' && item.name.trim().length > 0
+            ? item.name.trim()
+            : normalizedRoot;
+        const independent = 'independent' in item && item.independent === true;
+        descriptors.push({ name, root: normalizedRoot, independent });
       }
     }
   }
-  return roots;
+  return descriptors;
 }
 
 function isTouristAppId(value: string | undefined): boolean {
@@ -81,6 +109,221 @@ function isTemplateAppId(value: string): boolean {
   return /^wx0+$/i.test(value) || /^your[_-]?appid$/i.test(value);
 }
 
+function normalizeEnvPrivateKey(rawValue: string): string {
+  return rawValue.includes('\n') ? rawValue : rawValue.replace(/\\n/g, '\n');
+}
+
+function resolveWeChatPrivateKey(
+  target: NonNullable<AdapterContext['config']['targets']['wx']>,
+  configDir: string,
+): ResolvedPrivateKey {
+  const configuredEnvName = target.privateKeyEnv?.trim();
+  const configuredPath = target.privateKeyPath?.trim();
+
+  if (configuredEnvName) {
+    const rawEnvVal = process.env[configuredEnvName];
+    if (rawEnvVal && rawEnvVal.trim().length > 0) {
+      return {
+        kind: 'env',
+        envName: configuredEnvName,
+        value: normalizeEnvPrivateKey(rawEnvVal),
+      };
+    }
+    if (configuredPath) {
+      return {
+        kind: 'file',
+        filePath: path.resolve(configDir, configuredPath),
+      };
+    }
+    return {
+      kind: 'missing',
+      message: `WeChat private key environment variable "${configuredEnvName}" is not set or empty.`,
+      hint: `Export ${configuredEnvName} in your shell/CI secrets, or set targets.wx.privateKeyPath to a key file outside your Git repository.`,
+    };
+  }
+
+  if (configuredPath) {
+    return {
+      kind: 'file',
+      filePath: path.resolve(configDir, configuredPath),
+    };
+  }
+
+  const defaultEnvVal = process.env[DEFAULT_WX_PRIVATE_KEY_ENV];
+  if (defaultEnvVal && defaultEnvVal.trim().length > 0) {
+    return {
+      kind: 'env',
+      envName: DEFAULT_WX_PRIVATE_KEY_ENV,
+      value: normalizeEnvPrivateKey(defaultEnvVal),
+    };
+  }
+
+  return {
+    kind: 'missing',
+    message:
+      'WeChat private key is not configured (set targets.wx.privateKeyEnv / WX_PRIVATE_KEY or targets.wx.privateKeyPath).',
+    hint: 'Recommended: export WX_PRIVATE_KEY and set targets.wx.privateKeyEnv: "WX_PRIVATE_KEY", or point targets.wx.privateKeyPath to a file outside your Git repository.',
+  };
+}
+
+async function findGitRoot(startDir: string): Promise<string | null> {
+  let current = path.resolve(startDir);
+  while (true) {
+    if (await pathExists(path.join(current, '.git'))) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return null;
+    }
+    current = parent;
+  }
+}
+
+function matchesGitignorePattern(relPath: string, rawPattern: string): boolean {
+  let pattern = rawPattern.trim();
+  if (!pattern || pattern.startsWith('#')) {
+    return false;
+  }
+
+  const dirOnly = pattern.endsWith('/');
+  if (dirOnly) {
+    pattern = pattern.slice(0, -1);
+  }
+  const anchored = pattern.startsWith('/') || pattern.includes('/');
+  if (pattern.startsWith('/')) {
+    pattern = pattern.slice(1);
+  }
+  if (!pattern) {
+    return false;
+  }
+
+  const rx = globToRegExp(pattern);
+  if (dirOnly) {
+    const dirSegments = relPath.split('/').slice(0, -1);
+    if (anchored) {
+      let acc = '';
+      for (const seg of dirSegments) {
+        acc = acc ? `${acc}/${seg}` : seg;
+        if (rx.test(acc)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return dirSegments.some((seg) => rx.test(seg));
+  }
+
+  if (anchored) {
+    return rx.test(relPath);
+  }
+  const basename = relPath.split('/').pop() ?? relPath;
+  return rx.test(basename) || rx.test(relPath);
+}
+
+async function isIgnoredByGitignoreHeuristic(gitRoot: string, targetPath: string): Promise<boolean> {
+  const relFromRoot = normalizePosixPath(path.relative(gitRoot, targetPath));
+  const dirSegments = path.dirname(relFromRoot) === '.' ? [] : path.dirname(relFromRoot).split('/');
+
+  const dirsToCheck = [gitRoot];
+  let accDir = gitRoot;
+  for (const seg of dirSegments) {
+    if (!seg || seg === '.') {
+      continue;
+    }
+    accDir = path.join(accDir, seg);
+    dirsToCheck.push(accDir);
+  }
+
+  let ignored = false;
+  for (const dir of dirsToCheck) {
+    const ignoreFile = path.join(dir, '.gitignore');
+    if (!(await isFile(ignoreFile))) {
+      continue;
+    }
+    let content: string;
+    try {
+      content = await readFile(ignoreFile, 'utf8');
+    } catch {
+      continue;
+    }
+    const relToIgnoreDir = normalizePosixPath(path.relative(dir, targetPath));
+    for (const rawLine of content.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('#')) {
+        continue;
+      }
+      const negated = trimmed.startsWith('!');
+      const pattern = negated ? trimmed.slice(1) : trimmed;
+      if (matchesGitignorePattern(relToIgnoreDir, pattern)) {
+        ignored = !negated;
+      }
+    }
+  }
+
+  return ignored;
+}
+
+async function checkPrivateKeyGitHygiene(keyPath: string): Promise<GitKeyHygieneStatus> {
+  const resolvedKey = path.resolve(keyPath);
+  const gitRoot = await findGitRoot(path.dirname(resolvedKey));
+  if (!gitRoot) {
+    return 'outside-git';
+  }
+
+  const relPosix = normalizePosixPath(path.relative(gitRoot, resolvedKey));
+  if (!relPosix || relPosix.startsWith('..')) {
+    return 'outside-git';
+  }
+
+  const gitBin = await findExecutable('git', { cwd: gitRoot });
+  if (gitBin) {
+    const runner = createDefaultCommandRunner();
+    try {
+      const trackedRes = await runner.exec(
+        gitBin,
+        ['ls-files', '--error-unmatch', '--', relPosix],
+        { cwd: gitRoot, inheritStdio: false },
+      );
+      if (trackedRes.exitCode === 0) {
+        return 'tracked';
+      }
+
+      const ignoreRes = await runner.exec(
+        gitBin,
+        ['check-ignore', '-q', '--', relPosix],
+        { cwd: gitRoot, inheritStdio: false },
+      );
+      if (ignoreRes.exitCode === 0) {
+        return 'ignored';
+      }
+      if (ignoreRes.exitCode === 1) {
+        return 'unignored';
+      }
+    } catch {
+      // Fall back to .gitignore heuristic if git invocation fails
+    }
+  }
+
+  return (await isIgnoredByGitignoreHeuristic(gitRoot, resolvedKey)) ? 'ignored' : 'unignored';
+}
+
+async function withTempPrivateKeyFile<T>(
+  keyContent: string,
+  fn: (tempKeyPath: string) => Promise<T>,
+): Promise<T> {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'minigame-ship-wx-key-'));
+  try {
+    await chmod(tempDir, 0o700).catch(() => {});
+    const tempKeyPath = path.join(tempDir, 'private.key');
+    await writeFile(tempKeyPath, keyContent, { encoding: 'utf8', mode: 0o600 });
+    await chmod(tempKeyPath, 0o600).catch(() => {});
+    return await fn(tempKeyPath);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}
+
 function buildMiniprogramCiArgs(params: {
   projectPath: string;
   privateKeyPath: string;
@@ -88,6 +331,7 @@ function buildMiniprogramCiArgs(params: {
   version: string;
   desc: string;
   robot: number;
+  ignores?: string[];
   setting?: Record<string, boolean>;
 }): string[] {
   const args = [
@@ -104,16 +348,33 @@ function buildMiniprogramCiArgs(params: {
     params.desc,
     '-r',
     String(params.robot),
-    '--type',
+    '--project-type',
     'miniGame',
   ];
 
-  if (params.setting?.es6) {
-    args.push('--enable-es6', 'true');
+  for (const pattern of params.ignores ?? []) {
+    args.push('--project-ignores', pattern);
   }
-  if (params.setting?.minify) {
-    args.push('--enable-minify', 'true');
+
+  const settingFlagMap: Record<string, string> = {
+    es6: '--enable-es6',
+    es7: '--enable-es7',
+    minify: '--enable-minify',
+    minifyJS: '--enable-minify-js',
+    minifyWXML: '--enable-minify-wxml',
+    minifyWXSS: '--enable-minify-wxss',
+    codeProtect: '--enable-code-protect',
+    useProjectConfig: '--use-project-config',
+  };
+
+  if (params.setting) {
+    for (const [key, flag] of Object.entries(settingFlagMap)) {
+      if (params.setting[key]) {
+        args.push(flag, 'true');
+      }
+    }
   }
+
   return args;
 }
 
@@ -139,7 +400,7 @@ export const wechatAdapter: PlatformAdapter = {
     const projectPath = path.resolve(ctx.configDir, target.projectPath ?? target.outDir);
     const dirExists = await isDirectory(projectPath);
 
-    let subpackageRoots: string[] = [];
+    let subpackages: SubpackageDescriptor[] = [];
     let fileAppId: string | undefined;
 
     if (!dirExists) {
@@ -177,12 +438,12 @@ export const wechatAdapter: PlatformAdapter = {
             message: `Invalid JSON in ${gameJsonPath}: ${gameJson.ok ? 'root must be an object' : gameJson.error}`,
           });
         } else {
-          subpackageRoots = extractSubpackageRoots(gameJson.data);
+          subpackages = extractSubpackages(gameJson.data);
           results.push({
             target: 'wx',
             code: 'wx.game-json',
             status: 'pass',
-            message: `Found valid game.json${subpackageRoots.length > 0 ? ` (${subpackageRoots.length} subpackage(s))` : ''}.`,
+            message: `Found valid game.json${subpackages.length > 0 ? ` (${subpackages.length} subpackage(s))` : ''}.`,
           });
         }
       }
@@ -223,38 +484,42 @@ export const wechatAdapter: PlatformAdapter = {
       }
 
       const size = await calculateDirectorySize(projectPath, {
-        excludePrefixes: subpackageRoots,
+        excludePrefixes: subpackages.map((sp) => sp.root),
         ignores: target.ignores,
       });
-      const maxBytes = Math.floor(target.maxMainPackageSizeMB * BYTES_PER_MB);
+
+      // 1. Main package pre-compile estimate (default 4 MB)
+      const maxMainBytes = Math.floor(target.maxMainPackageSizeMB * BYTES_PER_MB);
       const subNote =
         size.subpackageBytes > 0
           ? ` (excluding ${formatBytes(size.subpackageBytes)} in subpackages)`
           : '';
 
-      if (size.mainPackageBytes > maxBytes) {
+      if (size.mainPackageBytes > maxMainBytes) {
         results.push({
           target: 'wx',
           code: 'wx.package-size',
           status: 'error',
-          message: `Main package size ${formatBytes(size.mainPackageBytes)} exceeds WeChat ${target.maxMainPackageSizeMB} MB limit (${formatBytes(maxBytes)})${subNote}.`,
+          message: `Main package pre-compile estimate ${formatBytes(size.mainPackageBytes)} exceeds WeChat ${target.maxMainPackageSizeMB} MB limit (${formatBytes(maxMainBytes)})${subNote}.`,
           hint: 'Move large assets/levels into WeChat subpackages or remote CDN bundles.',
           details: {
+            estimateType: 'pre-compile-raw-files',
             mainPackageBytes: size.mainPackageBytes,
-            maxBytes,
+            maxBytes: maxMainBytes,
             totalBytes: size.totalBytes,
             subpackageBytes: size.subpackageBytes,
           },
         });
-      } else if (size.mainPackageBytes > maxBytes * 0.9) {
+      } else if (size.mainPackageBytes > maxMainBytes * 0.9) {
         results.push({
           target: 'wx',
           code: 'wx.package-size',
           status: 'warn',
-          message: `Main package size ${formatBytes(size.mainPackageBytes)} is approaching the ${target.maxMainPackageSizeMB} MB limit${subNote}.`,
+          message: `Main package pre-compile estimate ${formatBytes(size.mainPackageBytes)} is approaching the ${target.maxMainPackageSizeMB} MB limit${subNote}.`,
           details: {
+            estimateType: 'pre-compile-raw-files',
             mainPackageBytes: size.mainPackageBytes,
-            maxBytes,
+            maxBytes: maxMainBytes,
             totalBytes: size.totalBytes,
             subpackageBytes: size.subpackageBytes,
           },
@@ -264,14 +529,106 @@ export const wechatAdapter: PlatformAdapter = {
           target: 'wx',
           code: 'wx.package-size',
           status: 'pass',
-          message: `Main package size ${formatBytes(size.mainPackageBytes)} / ${target.maxMainPackageSizeMB} MB limit${subNote}.`,
+          message: `Main package pre-compile estimate ${formatBytes(size.mainPackageBytes)} / ${target.maxMainPackageSizeMB} MB limit${subNote}.`,
           details: {
+            estimateType: 'pre-compile-raw-files',
             mainPackageBytes: size.mainPackageBytes,
-            maxBytes,
+            maxBytes: maxMainBytes,
             totalBytes: size.totalBytes,
             subpackageBytes: size.subpackageBytes,
           },
         });
+      }
+
+      // 2. Total package pre-compile estimate (official WeChat 30 MB limit)
+      const maxTotalBytes = Math.floor(target.maxTotalPackageSizeMB * BYTES_PER_MB);
+      if (size.totalBytes > maxTotalBytes) {
+        results.push({
+          target: 'wx',
+          code: 'wx.total-package-size',
+          status: 'error',
+          message: `Total package pre-compile estimate ${formatBytes(size.totalBytes)} exceeds WeChat ${target.maxTotalPackageSizeMB} MB total limit (${formatBytes(maxTotalBytes)}).`,
+          hint: 'Compress audio/textures or offload optional assets to remote CDN hosting.',
+          details: {
+            estimateType: 'pre-compile-raw-files',
+            totalBytes: size.totalBytes,
+            maxTotalBytes,
+          },
+        });
+      } else if (size.totalBytes > maxTotalBytes * 0.9) {
+        results.push({
+          target: 'wx',
+          code: 'wx.total-package-size',
+          status: 'warn',
+          message: `Total package pre-compile estimate ${formatBytes(size.totalBytes)} is approaching the ${target.maxTotalPackageSizeMB} MB total limit.`,
+          details: {
+            estimateType: 'pre-compile-raw-files',
+            totalBytes: size.totalBytes,
+            maxTotalBytes,
+          },
+        });
+      } else {
+        results.push({
+          target: 'wx',
+          code: 'wx.total-package-size',
+          status: 'pass',
+          message: `Total package pre-compile estimate ${formatBytes(size.totalBytes)} / ${target.maxTotalPackageSizeMB} MB total limit.`,
+          details: {
+            estimateType: 'pre-compile-raw-files',
+            totalBytes: size.totalBytes,
+            maxTotalBytes,
+          },
+        });
+      }
+
+      // 3. Independent subpackage pre-compile estimate (official WeChat 4 MB limit each)
+      const maxIndepBytes = Math.floor(target.maxIndependentSubpackageSizeMB * BYTES_PER_MB);
+      for (const sp of subpackages.filter((item) => item.independent)) {
+        const spBytes = size.subpackageBytesByPrefix[sp.root] ?? 0;
+        if (spBytes > maxIndepBytes) {
+          results.push({
+            target: 'wx',
+            code: 'wx.independent-subpackage-size',
+            status: 'error',
+            message: `Independent subpackage "${sp.name}" (${sp.root}) pre-compile estimate ${formatBytes(spBytes)} exceeds WeChat ${target.maxIndependentSubpackageSizeMB} MB limit (${formatBytes(maxIndepBytes)}).`,
+            hint: 'Keep each independent subpackage under 4 MB or move heavy assets to regular subpackages / remote CDN.',
+            details: {
+              estimateType: 'pre-compile-raw-files',
+              subpackage: sp.name,
+              root: sp.root,
+              bytes: spBytes,
+              maxBytes: maxIndepBytes,
+            },
+          });
+        } else if (spBytes > maxIndepBytes * 0.9) {
+          results.push({
+            target: 'wx',
+            code: 'wx.independent-subpackage-size',
+            status: 'warn',
+            message: `Independent subpackage "${sp.name}" (${sp.root}) pre-compile estimate ${formatBytes(spBytes)} is approaching the ${target.maxIndependentSubpackageSizeMB} MB limit.`,
+            details: {
+              estimateType: 'pre-compile-raw-files',
+              subpackage: sp.name,
+              root: sp.root,
+              bytes: spBytes,
+              maxBytes: maxIndepBytes,
+            },
+          });
+        } else {
+          results.push({
+            target: 'wx',
+            code: 'wx.independent-subpackage-size',
+            status: 'pass',
+            message: `Independent subpackage "${sp.name}" (${sp.root}) pre-compile estimate ${formatBytes(spBytes)} / ${target.maxIndependentSubpackageSizeMB} MB limit.`,
+            details: {
+              estimateType: 'pre-compile-raw-files',
+              subpackage: sp.name,
+              root: sp.root,
+              bytes: spBytes,
+              maxBytes: maxIndepBytes,
+            },
+          });
+        }
       }
     }
 
@@ -329,23 +686,31 @@ export const wechatAdapter: PlatformAdapter = {
       });
     }
 
-    if (!target.privateKeyPath) {
+    const resolvedKey = resolveWeChatPrivateKey(target, ctx.configDir);
+    if (resolvedKey.kind === 'missing') {
       results.push({
         target: 'wx',
         code: 'wx.private-key',
         status: 'error',
-        message: 'targets.wx.privateKeyPath is not configured.',
-        hint: 'Download your upload private key from mp.weixin.qq.com and set targets.wx.privateKeyPath.',
+        message: resolvedKey.message,
+        hint: resolvedKey.hint,
+      });
+    } else if (resolvedKey.kind === 'env') {
+      results.push({
+        target: 'wx',
+        code: 'wx.private-key',
+        status: 'pass',
+        message: `WeChat private key provided via environment variable "${resolvedKey.envName}".`,
       });
     } else {
-      const keyPath = path.resolve(ctx.configDir, target.privateKeyPath);
+      const keyPath = resolvedKey.filePath;
       if (!(await isFile(keyPath))) {
         results.push({
           target: 'wx',
           code: 'wx.private-key',
           status: 'error',
           message: `WeChat private key file not found: ${keyPath}`,
-          hint: 'Verify targets.wx.privateKeyPath points to a valid .key file.',
+          hint: 'Verify targets.wx.privateKeyPath points to a valid .key file, or switch to targets.wx.privateKeyEnv ("WX_PRIVATE_KEY").',
         });
       } else {
         results.push({
@@ -354,12 +719,68 @@ export const wechatAdapter: PlatformAdapter = {
           status: 'pass',
           message: `Found private key: ${keyPath}`,
         });
+
+        const hygiene = await checkPrivateKeyGitHygiene(keyPath);
+        if (hygiene === 'tracked') {
+          results.push({
+            target: 'wx',
+            code: 'wx.private-key-security',
+            status: 'warn',
+            message: `SECURITY WARNING: WeChat private key "${keyPath}" is tracked by Git! Never commit private keys to source control.`,
+            hint: 'Remove the key from Git, rotate it on mp.weixin.qq.com, and switch to targets.wx.privateKeyEnv ("WX_PRIVATE_KEY") or store it outside the repository.',
+          });
+        } else if (hygiene === 'unignored') {
+          results.push({
+            target: 'wx',
+            code: 'wx.private-key-security',
+            status: 'warn',
+            message: `SECURITY WARNING: WeChat private key "${keyPath}" is inside a Git repository and is not ignored by .gitignore. Never commit private keys!`,
+            hint: 'Add the key path to .gitignore, move the key outside the repository, or switch to targets.wx.privateKeyEnv ("WX_PRIVATE_KEY").',
+          });
+        }
       }
     }
 
     const sdkPath = tryResolveMiniprogramCi(ctx.configPath);
-    const cliPath = await ctx.runner.which(target.cliPath);
-    if (sdkPath || cliPath) {
+    const cliPath = await ctx.runner.which(target.cliPath, { cwd: ctx.configDir });
+    const missingToolSeverity = ctx.dryRun ? 'warn' : 'error';
+
+    if (target.uploadMode === 'sdk') {
+      if (sdkPath) {
+        results.push({
+          target: 'wx',
+          code: 'wx.ci-tool',
+          status: 'pass',
+          message: `miniprogram-ci SDK is available (${sdkPath}).`,
+        });
+      } else {
+        results.push({
+          target: 'wx',
+          code: 'wx.ci-tool',
+          status: missingToolSeverity,
+          message:
+            'targets.wx.uploadMode is "sdk", but the "miniprogram-ci" Node package could not be resolved.',
+          hint: 'Install with "npm i -D miniprogram-ci" or change targets.wx.uploadMode to "cli" / "auto".',
+        });
+      }
+    } else if (target.uploadMode === 'cli') {
+      if (cliPath) {
+        results.push({
+          target: 'wx',
+          code: 'wx.ci-tool',
+          status: 'pass',
+          message: `miniprogram-ci CLI is available (${cliPath}).`,
+        });
+      } else {
+        results.push({
+          target: 'wx',
+          code: 'wx.ci-tool',
+          status: missingToolSeverity,
+          message: `targets.wx.uploadMode is "cli", but "${target.cliPath}" was not found.`,
+          hint: 'Install miniprogram-ci on PATH, configure targets.wx.cliPath, or switch uploadMode to "sdk".',
+        });
+      }
+    } else if (sdkPath || cliPath) {
       const modes: string[] = [];
       if (sdkPath) modes.push('SDK');
       if (cliPath) modes.push(`CLI: ${cliPath}`);
@@ -373,7 +794,7 @@ export const wechatAdapter: PlatformAdapter = {
       results.push({
         target: 'wx',
         code: 'wx.ci-tool',
-        status: 'warn',
+        status: missingToolSeverity,
         message: `miniprogram-ci not found as a Node dependency or on PATH ("${target.cliPath}").`,
         hint: 'Install with "npm i -D miniprogram-ci" before running a live deploy.',
       });
@@ -453,25 +874,39 @@ export const wechatAdapter: PlatformAdapter = {
     if (!appid) {
       throw new Error('WeChat appid is required for deployment.');
     }
-    if (!target.privateKeyPath) {
-      throw new Error('WeChat privateKeyPath is required for deployment.');
+
+    const resolvedKey = resolveWeChatPrivateKey(target, ctx.configDir);
+    if (resolvedKey.kind === 'missing') {
+      throw new Error(resolvedKey.message);
     }
 
-    const privateKeyPath = path.resolve(ctx.configDir, target.privateKeyPath);
-    const cliArgs = buildMiniprogramCiArgs({
+    const effectiveSetting = target.setting ?? { es6: true };
+    const sdkAvailable = tryResolveMiniprogramCi(ctx.configPath) !== null;
+    const effectiveMode =
+      target.uploadMode === 'auto' ? (sdkAvailable ? 'sdk' : 'cli') : target.uploadMode;
+
+    const displayKeyPath =
+      resolvedKey.kind === 'file'
+        ? resolvedKey.filePath
+        : `<temp-file-from-env:${resolvedKey.envName}>`;
+    const privateKeySource =
+      resolvedKey.kind === 'file' ? resolvedKey.filePath : `env:${resolvedKey.envName}`;
+
+    const plannedCliArgs = buildMiniprogramCiArgs({
       projectPath,
-      privateKeyPath,
+      privateKeyPath: displayKeyPath,
       appid,
       version: ctx.version,
       desc: ctx.desc,
       robot: target.robot,
-      setting: target.setting,
+      ignores: target.ignores,
+      setting: effectiveSetting,
     });
-    const plannedCommand = formatCommand(target.cliPath, cliArgs);
 
-    const sdkAvailable = tryResolveMiniprogramCi(ctx.configPath) !== null;
-    const effectiveMode =
-      target.uploadMode === 'auto' ? (sdkAvailable ? 'sdk' : 'cli') : target.uploadMode;
+    const plannedCommand =
+      effectiveMode === 'sdk'
+        ? `miniprogram-ci SDK: Project({ appid: "${appid}", type: "miniGame", projectPath: "${projectPath}", privateKeyPath: "${displayKeyPath}", ignores: ${JSON.stringify(target.ignores)} }) -> upload({ version: "${ctx.version}", desc: ${JSON.stringify(ctx.desc)}, robot: ${target.robot}, setting: ${JSON.stringify(effectiveSetting)} })`
+        : formatCommand(target.cliPath, plannedCliArgs);
 
     if (ctx.dryRun) {
       return {
@@ -482,56 +917,119 @@ export const wechatAdapter: PlatformAdapter = {
         plannedCommands: [plannedCommand],
         details: {
           mode: effectiveMode,
+          uploadMode: target.uploadMode,
           appid,
           projectPath,
-          privateKeyPath,
+          privateKeySource,
           version: ctx.version,
           desc: ctx.desc,
           robot: target.robot,
           ignores: target.ignores,
+          setting: effectiveSetting,
+          ...(effectiveMode === 'cli' ? { cliPath: target.cliPath, args: plannedCliArgs } : {}),
         },
       };
     }
 
-    if (effectiveMode === 'sdk') {
-      const ci = await loadMiniprogramCi(ctx.configPath);
-      const project = new ci.Project({
-        appid,
-        type: 'miniGame',
+    const inheritStdio = ctx.inheritStdio ?? true;
+
+    const executeUploadWithKeyFile = async (actualKeyPath: string): Promise<DeployResult> => {
+      if (effectiveMode === 'sdk') {
+        const capturedLogs: string[] = [];
+        const origLog = console.log;
+        const origInfo = console.info;
+        const origWarn = console.warn;
+        if (!inheritStdio) {
+          const capture = (...args: unknown[]) => {
+            capturedLogs.push(args.map((a) => String(a)).join(' '));
+          };
+          console.log = capture;
+          console.info = capture;
+          console.warn = capture;
+        }
+        try {
+          const ci = await loadMiniprogramCi(ctx.configPath);
+          const project = new ci.Project({
+            appid,
+            type: 'miniGame',
+            projectPath,
+            privateKeyPath: actualKeyPath,
+            ignores: target.ignores,
+          });
+          await ci.upload({
+            project,
+            version: ctx.version,
+            desc: ctx.desc,
+            robot: target.robot,
+            setting: effectiveSetting,
+          });
+        } finally {
+          if (!inheritStdio) {
+            console.log = origLog;
+            console.info = origInfo;
+            console.warn = origWarn;
+          }
+        }
+        return {
+          target: 'wx',
+          dryRun: false,
+          success: true,
+          summary: `Uploaded WeChat Mini Game (${appid}) v${ctx.version} via miniprogram-ci SDK`,
+          plannedCommands: [plannedCommand],
+          details: {
+            mode: 'sdk',
+            privateKeySource,
+            ignores: target.ignores,
+            ...(!inheritStdio && capturedLogs.length > 0
+              ? { stdout: capturedLogs.join('\n') }
+              : {}),
+          },
+        };
+      }
+
+      const liveCliArgs = buildMiniprogramCiArgs({
         projectPath,
-        privateKeyPath,
-        ignores: target.ignores,
-      });
-      await ci.upload({
-        project,
+        privateKeyPath: actualKeyPath,
+        appid,
         version: ctx.version,
         desc: ctx.desc,
         robot: target.robot,
-        setting: target.setting ?? { es6: true },
+        ignores: target.ignores,
+        setting: effectiveSetting,
       });
+
+      const result = await ctx.runner.exec(target.cliPath, liveCliArgs, {
+        cwd: ctx.configDir,
+        inheritStdio,
+      });
+      if (result.exitCode !== 0) {
+        const detail = result.stderr.trim() || result.stdout.trim();
+        throw new Error(
+          `miniprogram-ci upload exited with code ${result.exitCode}${detail ? `: ${detail}` : ''}`,
+        );
+      }
+
       return {
         target: 'wx',
         dryRun: false,
         success: true,
-        summary: `Uploaded WeChat Mini Game (${appid}) v${ctx.version} via miniprogram-ci SDK`,
+        summary: `Uploaded WeChat Mini Game (${appid}) v${ctx.version} via miniprogram-ci CLI`,
         plannedCommands: [plannedCommand],
+        details: {
+          mode: 'cli',
+          privateKeySource,
+          ignores: target.ignores,
+          ...(!inheritStdio && (result.stdout.trim() || result.stderr.trim())
+            ? { stdout: result.stdout.trim(), stderr: result.stderr.trim() }
+            : {}),
+        },
       };
-    }
-
-    const result = await ctx.runner.exec(target.cliPath, cliArgs, {
-      cwd: ctx.configDir,
-      inheritStdio: true,
-    });
-    if (result.exitCode !== 0) {
-      throw new Error(`miniprogram-ci upload exited with code ${result.exitCode}`);
-    }
-
-    return {
-      target: 'wx',
-      dryRun: false,
-      success: true,
-      summary: `Uploaded WeChat Mini Game (${appid}) v${ctx.version} via miniprogram-ci CLI`,
-      plannedCommands: [plannedCommand],
     };
+
+    if (resolvedKey.kind === 'env') {
+      return withTempPrivateKeyFile(resolvedKey.value, executeUploadWithKeyFile);
+    }
+
+    return executeUploadWithKeyFile(resolvedKey.filePath);
   },
 };

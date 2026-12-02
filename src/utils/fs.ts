@@ -45,10 +45,15 @@ export async function writeJsonFile(filePath: string, data: unknown): Promise<vo
 }
 
 export function normalizePosixPath(relPath: string): string {
-  return relPath.split(path.sep).join('/').replace(/^\/+/, '').replace(/\/+$/, '');
+  let normalized = relPath.replace(/\\/g, '/').replace(/\/+/g, '/');
+  while (normalized.startsWith('./') || normalized.startsWith('/')) {
+    normalized = normalized.startsWith('./') ? normalized.slice(2) : normalized.slice(1);
+  }
+  normalized = normalized.replace(/\/+$/, '');
+  return normalized === '.' ? '' : normalized;
 }
 
-function globToRegExp(pattern: string): RegExp {
+export function globToRegExp(pattern: string): RegExp {
   const normalized = normalizePosixPath(pattern);
   let regexStr = '^';
   let i = 0;
@@ -84,6 +89,7 @@ export interface DirectorySizeResult {
   totalBytes: number;
   mainPackageBytes: number;
   subpackageBytes: number;
+  subpackageBytesByPrefix: Record<string, number>;
   fileCount: number;
 }
 
@@ -94,9 +100,19 @@ export async function calculateDirectorySize(
     ignores?: string[];
   } = {},
 ): Promise<DirectorySizeResult> {
-  const normalizedPrefixes = (options.excludePrefixes ?? [])
-    .map((prefix) => normalizePosixPath(prefix))
-    .filter((prefix) => prefix.length > 0);
+  const uniquePrefixes = Array.from(
+    new Set(
+      (options.excludePrefixes ?? [])
+        .map((prefix) => normalizePosixPath(prefix))
+        .filter((prefix) => prefix.length > 0),
+    ),
+  );
+  // Longest-prefix first so nested subpackage roots are attributed accurately.
+  const sortedPrefixes = [...uniquePrefixes].sort((a, b) => b.length - a.length);
+  const subpackageBytesByPrefix: Record<string, number> = {};
+  for (const prefix of uniquePrefixes) {
+    subpackageBytesByPrefix[prefix] = 0;
+  }
 
   const ignoreRegexes = (options.ignores ?? []).map((pattern) => globToRegExp(pattern));
 
@@ -108,6 +124,9 @@ export async function calculateDirectorySize(
   async function walk(currentDir: string): Promise<void> {
     const entries = await readdir(currentDir, { withFileTypes: true });
     for (const entry of entries) {
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
       const fullPath = path.join(currentDir, entry.name);
       const relPosix = normalizePosixPath(path.relative(rootDir, fullPath));
 
@@ -126,11 +145,13 @@ export async function calculateDirectorySize(
         fileCount += 1;
         totalBytes += fileStat.size;
 
-        const isSubpackage = normalizedPrefixes.some(
+        const matchedPrefix = sortedPrefixes.find(
           (prefix) => relPosix === prefix || relPosix.startsWith(`${prefix}/`),
         );
-        if (isSubpackage) {
+        if (matchedPrefix) {
           subpackageBytes += fileStat.size;
+          subpackageBytesByPrefix[matchedPrefix] =
+            (subpackageBytesByPrefix[matchedPrefix] ?? 0) + fileStat.size;
         } else {
           mainPackageBytes += fileStat.size;
         }
@@ -144,6 +165,7 @@ export async function calculateDirectorySize(
     totalBytes,
     mainPackageBytes,
     subpackageBytes,
+    subpackageBytesByPrefix,
     fileCount,
   };
 }

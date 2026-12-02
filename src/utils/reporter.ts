@@ -70,15 +70,36 @@ export function formatDeployReport(results: DeployResult[], dryRun: boolean): st
   lines.push('');
 
   for (const res of results) {
-    const statusLabel = res.success
-      ? dryRun
-        ? pc.cyan('PLAN')
-        : pc.green('DONE')
-      : pc.red('FAIL');
+    const statusLabel = res.skipped
+      ? pc.yellow('SKIP')
+      : res.success
+        ? dryRun
+          ? pc.cyan('PLAN')
+          : pc.green('DONE')
+        : pc.red('FAIL');
     lines.push(`${statusLabel}  ${pc.bold(`[${res.target}]`)}  ${res.summary}`);
     for (const cmd of res.plannedCommands) {
       lines.push(`      ${pc.dim('$')} ${cmd}`);
     }
+  }
+
+  const succeeded = results.filter((r) => r.success).map((r) => r.target);
+  const failed = results.filter((r) => !r.success && !r.skipped).map((r) => r.target);
+  const skipped = results.filter((r) => r.skipped).map((r) => r.target);
+
+  if (!dryRun || failed.length > 0 || skipped.length > 0) {
+    lines.push('');
+    const parts: string[] = [];
+    if (succeeded.length > 0) {
+      parts.push(pc.green(`${succeeded.length} succeeded (${succeeded.join(', ')})`));
+    }
+    if (failed.length > 0) {
+      parts.push(pc.red(`${failed.length} failed (${failed.join(', ')})`));
+    }
+    if (skipped.length > 0) {
+      parts.push(pc.yellow(`${skipped.length} skipped (${skipped.join(', ')})`));
+    }
+    lines.push(`Outcome: ${parts.join(', ')}`);
   }
 
   return lines.join('\n');

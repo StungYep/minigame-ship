@@ -24,6 +24,7 @@ export const douyinAdapter: PlatformAdapter = {
 
     const results: CheckResult[] = [];
     const outDir = path.resolve(ctx.configDir, target.outDir);
+    let fileAppId: string | undefined;
 
     if (!(await isDirectory(outDir))) {
       results.push({
@@ -68,31 +69,77 @@ export const douyinAdapter: PlatformAdapter = {
           });
         }
       }
+
+      const projectConfigPath = path.join(outDir, 'project.config.json');
+      if (!(await isFile(projectConfigPath))) {
+        results.push({
+          target: 'douyin',
+          code: 'douyin.project-config',
+          status: 'error',
+          message: `Required file missing: ${projectConfigPath}`,
+          hint: 'Add project.config.json to the Douyin artifact root or run "minigame-ship build --targets douyin" with targets.douyin.appid configured.',
+        });
+      } else {
+        const parsed = await readJsonFile<Record<string, unknown>>(projectConfigPath);
+        if (!parsed.ok || typeof parsed.data !== 'object' || parsed.data === null) {
+          results.push({
+            target: 'douyin',
+            code: 'douyin.project-config',
+            status: 'error',
+            message: `Invalid JSON in ${projectConfigPath}: ${parsed.ok ? 'root must be an object' : parsed.error}`,
+          });
+        } else {
+          if (typeof parsed.data.appid === 'string') {
+            fileAppId = parsed.data.appid.trim();
+          }
+          results.push({
+            target: 'douyin',
+            code: 'douyin.project-config',
+            status: 'pass',
+            message: 'Found valid project.config.json.',
+          });
+        }
+      }
     }
 
-    if (target.appid) {
-      const appid = target.appid.trim();
-      if (/^tt0+$/i.test(appid) || /^touristappid$/i.test(appid)) {
+    const configAppId = target.appid?.trim();
+    const effectiveAppId = configAppId || fileAppId;
+    if (effectiveAppId) {
+      if (/^touristappid$/i.test(effectiveAppId)) {
+        results.push({
+          target: 'douyin',
+          code: 'douyin.appid',
+          status: 'error',
+          message: `Placeholder appid "${effectiveAppId}" detected for Douyin target.`,
+          hint: 'Set your real Douyin Mini Game AppID from developer.open-douyin.com.',
+        });
+      } else if (/^tt0+$/i.test(effectiveAppId)) {
         results.push({
           target: 'douyin',
           code: 'douyin.appid',
           status: 'warn',
-          message: `Douyin appid "${appid}" looks like a placeholder.`,
-          hint: 'Set your real Douyin Mini Game AppID from open-douyin.com.',
+          message: `Douyin appid "${effectiveAppId}" looks like a placeholder.`,
+          hint: 'Set your real Douyin Mini Game AppID from developer.open-douyin.com.',
+        });
+      } else if (configAppId && fileAppId && configAppId !== fileAppId) {
+        results.push({
+          target: 'douyin',
+          code: 'douyin.appid',
+          status: 'warn',
+          message: `Config appid (${configAppId}) differs from project.config.json (${fileAppId}).`,
+          hint: 'Run "minigame-ship build --targets douyin" to sync project.config.json.',
         });
       } else {
         results.push({
           target: 'douyin',
           code: 'douyin.appid',
           status: 'pass',
-          message: `Douyin appid "${appid}" is configured.`,
+          message: `Douyin appid "${effectiveAppId}" is configured.`,
         });
       }
     }
 
-    const cliFound =
-      (await ctx.runner.which(target.cliPath)) ??
-      (target.cliPath === 'tmg' ? await ctx.runner.which('tt-ide-cli') : null);
+    const cliFound = await ctx.runner.which(target.cliPath, { cwd: ctx.configDir });
 
     if (cliFound) {
       results.push({
@@ -105,9 +152,9 @@ export const douyinAdapter: PlatformAdapter = {
       results.push({
         target: 'douyin',
         code: 'douyin.cli',
-        status: 'warn',
-        message: `Douyin CLI "${target.cliPath}" (tt-ide-cli) not found on PATH.`,
-        hint: 'Install with "npm i -g tt-ide-cli" and log in via "tmg login" before live deploy.',
+        status: ctx.dryRun ? 'warn' : 'error',
+        message: `Douyin CLI "${target.cliPath}" (from tt-minigame-ide-cli) not found on PATH.`,
+        hint: 'Install with "npm i -g tt-minigame-ide-cli" and log in via "tmg login" before live deploy.',
       });
     }
 
@@ -129,15 +176,27 @@ export const douyinAdapter: PlatformAdapter = {
     const configuredAppId = target.appid?.trim();
     const projectConfigPath = path.join(outDir, 'project.config.json');
 
-    if (configuredAppId && (await isFile(projectConfigPath))) {
-      const parsed = await readJsonFile<Record<string, unknown>>(projectConfigPath);
-      if (!parsed.ok) {
-        throw new Error(`Cannot parse ${projectConfigPath}: ${parsed.error}`);
+    if (configuredAppId) {
+      let existing: Record<string, unknown> = {};
+      if (await isFile(projectConfigPath)) {
+        const parsed = await readJsonFile<Record<string, unknown>>(projectConfigPath);
+        if (!parsed.ok) {
+          throw new Error(`Cannot parse ${projectConfigPath}: ${parsed.error}`);
+        }
+        existing = parsed.data;
+      } else {
+        existing = {
+          projectname: ctx.config.name,
+        };
       }
-      await writeJsonFile(projectConfigPath, {
-        ...parsed.data,
+      const updated: Record<string, unknown> = {
+        ...existing,
         appid: configuredAppId,
-      });
+      };
+      if (!updated.projectname) {
+        updated.projectname = ctx.config.name;
+      }
+      await writeJsonFile(projectConfigPath, updated);
       actions.push(`Injected appid "${configuredAppId}" into ${projectConfigPath}`);
     } else {
       actions.push(`Verified Douyin artifact directory ${outDir}`);
@@ -159,9 +218,6 @@ export const douyinAdapter: PlatformAdapter = {
     const outDir = path.resolve(ctx.configDir, target.outDir);
     const args = ['upload', outDir, '-v', ctx.version, '-c', ctx.desc];
 
-    if (target.channel) {
-      args.push('--channel', target.channel);
-    }
     if (target.qrcodeOutput) {
       args.push('-o', path.resolve(ctx.configDir, target.qrcodeOutput));
     }
@@ -173,23 +229,29 @@ export const douyinAdapter: PlatformAdapter = {
         target: 'douyin',
         dryRun: true,
         success: true,
-        summary: `Would upload Douyin Mini Game v${ctx.version} via tt-ide-cli (${target.cliPath})`,
+        summary: `Would upload Douyin Mini Game v${ctx.version} via tt-minigame-ide-cli (${target.cliPath})`,
         plannedCommands: [plannedCommand],
         details: {
           outDir,
           version: ctx.version,
           desc: ctx.desc,
-          channel: target.channel,
+          ...(target.qrcodeOutput
+            ? { qrcodeOutput: path.resolve(ctx.configDir, target.qrcodeOutput) }
+            : {}),
         },
       };
     }
 
+    const inheritStdio = ctx.inheritStdio ?? true;
     const result = await ctx.runner.exec(target.cliPath, args, {
       cwd: ctx.configDir,
-      inheritStdio: true,
+      inheritStdio,
     });
     if (result.exitCode !== 0) {
-      throw new Error(`${target.cliPath} upload exited with code ${result.exitCode}`);
+      const detail = result.stderr.trim() || result.stdout.trim();
+      throw new Error(
+        `${target.cliPath} upload exited with code ${result.exitCode}${detail ? `: ${detail}` : ''}`,
+      );
     }
 
     return {
@@ -198,6 +260,9 @@ export const douyinAdapter: PlatformAdapter = {
       success: true,
       summary: `Uploaded Douyin Mini Game v${ctx.version} via ${target.cliPath}`,
       plannedCommands: [plannedCommand],
+      ...(!inheritStdio && (result.stdout.trim() || result.stderr.trim())
+        ? { details: { stdout: result.stdout.trim(), stderr: result.stderr.trim() } }
+        : {}),
     };
   },
 };

@@ -12,4 +12,9 @@ export { runDoctor, type DoctorOptions, type DoctorResult } from './commands/doc
 export { runBuild, type BuildOptions, type BuildResult } from './commands/build.js';
 export { runDeploy, type DeployOptions, type DeployRunResult } from './commands/deploy.js';
 export { createProgram, runCli } from './program.js';
-export { createZipArchive, type ZipArchiveResult } from './utils/zip.js';
+export {
+  assertSafeZipEntryName,
+  createZipArchive,
+  type ZipArchiveResult,
+} from './utils/zip.js';
+export { createDefaultCommandRunner, findExecutable, formatCommand } from './utils/process.js';

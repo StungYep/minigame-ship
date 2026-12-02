@@ -15,6 +15,8 @@ export interface DeployOptions {
   version?: string;
   desc?: string;
   dryRun?: boolean;
+  failFast?: boolean;
+  inheritStdio?: boolean;
   cwd?: string;
   registry?: AdapterRegistry;
   runner?: CommandRunner;
@@ -24,9 +26,11 @@ export interface DeployOptions {
 export interface DeployRunResult {
   ok: boolean;
   dryRun: boolean;
+  failFast: boolean;
   preflightPassed: boolean;
   configPath: string;
   targets: TargetId[];
+  skippedTargets: TargetId[];
   version: string;
   desc: string;
   checks: CheckResult[];
@@ -38,6 +42,8 @@ export async function runDeploy(options: DeployOptions = {}): Promise<DeployRunR
   const runner = options.runner ?? createDefaultCommandRunner();
   const log = options.log ?? (() => {});
   const dryRun = Boolean(options.dryRun);
+  const failFast = Boolean(options.failFast);
+  const inheritStdio = options.inheritStdio ?? true;
 
   const loaded = await loadConfig(options.configPath, options.cwd);
   const selectedTargets = selectTargets(loaded.config, options.targets);
@@ -74,6 +80,7 @@ export async function runDeploy(options: DeployOptions = {}): Promise<DeployRunR
       version,
       desc,
       dryRun,
+      inheritStdio,
       runner,
       log,
     };
@@ -87,9 +94,11 @@ export async function runDeploy(options: DeployOptions = {}): Promise<DeployRunR
     return {
       ok: false,
       dryRun,
+      failFast,
       preflightPassed: false,
       configPath: loaded.configPath,
       targets: selectedTargets,
+      skippedTargets: [],
       version,
       desc,
       checks,
@@ -98,9 +107,11 @@ export async function runDeploy(options: DeployOptions = {}): Promise<DeployRunR
   }
 
   const results: DeployResult[] = [];
+  const skippedTargets: TargetId[] = [];
   let allSucceeded = true;
 
-  for (const targetId of selectedTargets) {
+  for (let i = 0; i < selectedTargets.length; i += 1) {
+    const targetId = selectedTargets[i]!;
     const adapter = registry.get(targetId)!;
     const ctx: AdapterContext = {
       config: loaded.config,
@@ -110,18 +121,17 @@ export async function runDeploy(options: DeployOptions = {}): Promise<DeployRunR
       version,
       desc,
       dryRun,
+      inheritStdio,
       runner,
       log,
     };
 
+    let targetSucceeded = false;
     try {
       const deployResult = await adapter.deploy(ctx);
       results.push(deployResult);
-      if (!deployResult.success) {
-        allSucceeded = false;
-      }
+      targetSucceeded = deployResult.success;
     } catch (err) {
-      allSucceeded = false;
       results.push({
         target: targetId,
         dryRun,
@@ -130,14 +140,34 @@ export async function runDeploy(options: DeployOptions = {}): Promise<DeployRunR
         plannedCommands: [],
       });
     }
+
+    if (!targetSucceeded) {
+      allSucceeded = false;
+      if (failFast && i + 1 < selectedTargets.length) {
+        for (const remainingTarget of selectedTargets.slice(i + 1)) {
+          skippedTargets.push(remainingTarget);
+          results.push({
+            target: remainingTarget,
+            dryRun,
+            success: false,
+            skipped: true,
+            summary: `Skipped due to --fail-fast after "${targetId}" failed`,
+            plannedCommands: [],
+          });
+        }
+        break;
+      }
+    }
   }
 
   return {
     ok: allSucceeded,
     dryRun,
+    failFast,
     preflightPassed: true,
     configPath: loaded.configPath,
     targets: selectedTargets,
+    skippedTargets,
     version,
     desc,
     checks,
