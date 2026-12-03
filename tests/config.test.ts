@@ -23,7 +23,7 @@ describe('config loading & schema validation', () => {
           targets: {
             wechat: {
               outDir: 'dist/wx',
-              appid: 'wx1234567890abcdef',
+              appid: 'wx-test-fixture-id',
               privateKeyPath: './private.wx.key',
             },
           },
@@ -138,7 +138,7 @@ describe('config loading & schema validation', () => {
       targets: {
         wx: {
           outDir: 'dist/wx',
-          appid: 'wx1234567890abcdef',
+          appid: 'wx-test-fixture-id',
           privateKeyEnv: 'WX_PRIVATE_KEY',
         },
       },

@@ -95,7 +95,7 @@ describe('preflight checks (doctor)', () => {
       wxProjectConfigAppId: 'touristappid',
     });
     const fixtureProjectFile = await createFullFixture({
-      wxAppId: 'wx1234567890abcdef',
+      wxAppId: 'wx-test-fixture-id',
       wxProjectConfigAppId: 'touristappid',
     });
     const runner = createStubRunner(['miniprogram-ci']);
@@ -238,7 +238,7 @@ describe('preflight checks (doctor)', () => {
   it('supports WeChat privateKeyEnv and warns when privateKeyPath is inside a Git repo and unignored or tracked', async () => {
     const envVar = 'MINIGAME_SHIP_TEST_WX_KEY';
     const prevEnv = process.env[envVar];
-    process.env[envVar] = '-----BEGIN RSA PRIVATE KEY-----\nTEST\n-----END RSA PRIVATE KEY-----';
+    process.env[envVar] = 'MOCK-WX-KEY-HEADER\nMOCK-TEST-BODY\nMOCK-WX-KEY-FOOTER';
 
     const envFixture = await createFullFixture({
       wxConfig: {

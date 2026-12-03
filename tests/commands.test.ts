@@ -43,7 +43,7 @@ describe('CLI command orchestration', () => {
 
   it('build runs configured build commands and injects configured appid into project.config.json', async () => {
     const fixture = await createFullFixture({
-      wxAppId: 'wx9988776655443322',
+      wxAppId: 'wx-test-injected-id',
       wxProjectConfigAppId: 'touristappid',
       extraConfig: {
         build: {
@@ -63,14 +63,14 @@ describe('CLI command orchestration', () => {
 
       expect(runner.shellCalls).toEqual(['echo building-game']);
       expect(result.results).toHaveLength(1);
-      expect(result.results[0]?.actions[0]).toContain('wx9988776655443322');
+      expect(result.results[0]?.actions[0]).toContain('wx-test-injected-id');
 
       const projectConfigRaw = await readFile(
         path.join(fixture.dir, 'dist', 'wx', 'project.config.json'),
         'utf8',
       );
       const projectConfig = JSON.parse(projectConfigRaw) as Record<string, unknown>;
-      expect(projectConfig.appid).toBe('wx9988776655443322');
+      expect(projectConfig.appid).toBe('wx-test-injected-id');
       expect(projectConfig.compileType).toBe('game');
       expect(projectConfig.setting).toEqual({ es6: true });
     } finally {
@@ -100,7 +100,7 @@ describe('CLI command orchestration', () => {
       const byTarget = new Map(result.results.map((r) => [r.target, r]));
 
       expect(byTarget.get('wx')?.plannedCommands[0]).toContain('miniprogram-ci upload');
-      expect(byTarget.get('wx')?.plannedCommands[0]).toContain('--appid wx1234567890abcdef');
+      expect(byTarget.get('wx')?.plannedCommands[0]).toContain('--appid wx-test-fixture-id');
       expect(byTarget.get('wx')?.plannedCommands[0]).toContain('--uv 2.0.1');
       expect(byTarget.get('wx')?.plannedCommands[0]).toContain('--project-type miniGame');
       expect(byTarget.get('wx')?.plannedCommands[0]).not.toContain('--type miniGame');
@@ -281,7 +281,7 @@ describe('CLI command orchestration', () => {
   it('WeChat privateKeyEnv writes a 0600 temp file during live deploy and cleans it up in finally (on success and error)', async () => {
     const envVar = 'MINIGAME_SHIP_TEST_LIVE_KEY';
     const prevEnv = process.env[envVar];
-    process.env[envVar] = '-----BEGIN RSA PRIVATE KEY-----\\nSECRET-KEY-LINE\\n-----END RSA PRIVATE KEY-----';
+    process.env[envVar] = 'MOCK-WX-KEY-HEADER\\nMOCK-KEY-BODY-LINE\\nMOCK-WX-KEY-FOOTER';
 
     const fixture = await createFullFixture({
       wxConfig: {
@@ -314,16 +314,14 @@ describe('CLI command orchestration', () => {
       });
       expect(okRes.ok).toBe(true);
       expect(seenKeyPath).not.toBe('');
-      expect(seenKeyContents).toBe(
-        '-----BEGIN RSA PRIVATE KEY-----\nSECRET-KEY-LINE\n-----END RSA PRIVATE KEY-----',
-      );
+      expect(seenKeyContents).toBe('MOCK-WX-KEY-HEADER\nMOCK-KEY-BODY-LINE\nMOCK-WX-KEY-FOOTER');
       if (process.platform !== 'win32') {
         expect(seenKeyMode).toBe(0o600);
       }
       // Temp key file must be removed after upload completes
       expect(await isFile(seenKeyPath)).toBe(false);
       // Planned command must not leak raw key material
-      expect(okRes.results[0]?.plannedCommands[0]).not.toContain('SECRET-KEY-LINE');
+      expect(okRes.results[0]?.plannedCommands[0]).not.toContain('MOCK-KEY-BODY-LINE');
       expect(okRes.results[0]?.plannedCommands[0]).toContain(`<temp-file-from-env:${envVar}>`);
 
       // Also verify cleanup when upload fails

@@ -59,7 +59,7 @@ npx minigame-ship deploy --targets wx,itch,web --version 1.0.0 --desc "Initial r
     "wx": {
       "enabled": true,
       "outDir": "dist/wx",
-      "appid": "wx1234567890abcdef",
+      "appid": "wx_example_appid",
       "privateKeyEnv": "WX_PRIVATE_KEY",
       "maxMainPackageSizeMB": 4,
       "maxTotalPackageSizeMB": 30,
@@ -70,7 +70,7 @@ npx minigame-ship deploy --targets wx,itch,web --version 1.0.0 --desc "Initial r
     "douyin": {
       "enabled": true,
       "outDir": "dist/douyin",
-      "appid": "tt1234567890abcdef",
+      "appid": "tt_example_appid",
       "cliPath": "tmg"
     },
     "itch": {
@@ -109,7 +109,7 @@ For a monorepo structured like [`StungYep/minigame-studio`](https://github.com/S
       "enabled": true,
       "outDir": "games/starter-demo/dist/wx",
       "buildCommand": "npm run build:wx --workspace=@minigame/starter-demo",
-      "appid": "wx1234567890abcdef",
+      "appid": "wx_example_appid",
       "privateKeyEnv": "WX_PRIVATE_KEY",
       "uploadMode": "auto",
       "maxMainPackageSizeMB": 4,

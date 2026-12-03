@@ -53,7 +53,7 @@ export async function createFullFixture(
       {
         compileType: 'game',
         projectname: 'fixture-game',
-        appid: overrides.wxProjectConfigAppId ?? overrides.wxAppId ?? 'wx1234567890abcdef',
+        appid: overrides.wxProjectConfigAppId ?? overrides.wxAppId ?? 'wx-test-fixture-id',
         setting: { es6: true },
       },
       null,
@@ -74,7 +74,7 @@ export async function createFullFixture(
     JSON.stringify(
       {
         projectname: 'fixture-game',
-        appid: 'tt1234567890abcdef',
+        appid: 'tt-test-fixture-id',
       },
       null,
       2,
@@ -98,7 +98,7 @@ export async function createFullFixture(
       wx: {
         enabled: true,
         outDir: 'dist/wx',
-        appid: overrides.wxAppId ?? 'wx1234567890abcdef',
+        appid: overrides.wxAppId ?? 'wx-test-fixture-id',
         privateKeyPath: './private.wx.key',
         maxMainPackageSizeMB: 4,
         robot: 1,
@@ -108,7 +108,7 @@ export async function createFullFixture(
       douyin: {
         enabled: true,
         outDir: 'dist/douyin',
-        appid: 'tt1234567890abcdef',
+        appid: 'tt-test-fixture-id',
         cliPath: 'tmg',
         ...(overrides.douyinConfig ?? {}),
       },
